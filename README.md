@@ -21,17 +21,40 @@ DOTFILES_REPOSITORY=owner/repository /bin/bash -c "$(curl -fsSL https://raw.gith
 
 ### macOS
 
-The script installs Homebrew when needed, installs GitHub CLI and chezmoi,
-authenticates to GitHub through the browser, and applies the dotfiles
-repository over HTTPS.
+The script installs Homebrew when needed, installs GitHub CLI and chezmoi as
+bootstrap prerequisites, authenticates to GitHub through the browser, and
+clones the dotfiles repository over HTTPS with `chezmoi init`. It then
+aligns the Homebrew package set with the deployed Brewfile
+(`chezmoi apply ~/.config/homebrew/Brewfile`, then
+`brew bundle install --global --no-upgrade`), resets the chezmoi state of
+the convergence scripts, applies the dotfiles twice, and checks that `mise`
+and the public skills CLI are installed. Bootstrapping does not update
+mise, uv, chezmoi or other unpinned tools; it only installs the bootstrap
+prerequisites.
 
 GitHub authentication requires confirmation in a browser on a new machine.
 
 ### Linux
 
+The script checks the OS prerequisites the dotfiles need before installing
+or changing anything and stops if any are missing, without installing OS
+packages:
+
+- On Debian and its derivatives (Ubuntu and others whose `/etc/os-release`
+  has `debian` in `ID` or `ID_LIKE`), it checks `curl`, `git`, `tar`,
+  `ca-certificates` and `libatomic1` with `dpkg-query`, then lists the
+  missing packages and the `sudo apt install` command.
+- On other distributions, it checks the `curl`, `git` and `tar` commands,
+  `libatomic.so.1` and the CA certificate file, then lists what is missing
+  and points to the OS package manager.
+
+Bootstrapping does not update mise, uv, chezmoi or other unpinned tools; it
+only installs the bootstrap prerequisites.
+
 The script applies the dotfiles repository over SSH when it can, and offers
 HTTPS when SSH fails. Either way, it installs the chezmoi binary to
-`~/.local/bin` without root privileges and needs `curl`.
+`~/.local/bin` without root privileges, runs `chezmoi init --apply`, and
+checks that `mise` and the public skills CLI are installed.
 
 #### SSH
 

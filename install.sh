@@ -25,6 +25,109 @@ login_github_https() {
     gh auth setup-git --hostname github.com
 }
 
+# Checks that the OS prerequisites the dotfiles need are installed, without
+# installing anything. Debian and its derivatives are checked with
+# dpkg-query; other distributions with commands, the shared library and the
+# CA certificate file.
+check_linux_prerequisites() {
+    local id="" id_like="" missing="" status="" pkg cmd
+
+    if [[ -r /etc/os-release ]]; then
+        # shellcheck disable=SC1091 # Reads the system file of this machine.
+        id="$(. /etc/os-release && printf '%s' "${ID-}")"
+        # shellcheck disable=SC1091
+        id_like="$(. /etc/os-release && printf '%s' "${ID_LIKE-}")"
+    fi
+
+    case " ${id} ${id_like} " in
+        *" debian "*)
+            for pkg in curl git tar ca-certificates libatomic1; do
+                status="$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || true)"
+                if [[ "$status" != installed ]]; then
+                    missing="${missing} ${pkg}"
+                fi
+            done
+            if [[ -n "$missing" ]]; then
+                echo "Missing OS prerequisites:${missing}" >&2
+                echo "Install them with: sudo apt install${missing}" >&2
+                return 1
+            fi
+            ;;
+        *)
+            for cmd in curl git tar; do
+                if ! command -v "$cmd" >/dev/null 2>&1; then
+                    missing="${missing} ${cmd}"
+                fi
+            done
+            if ! ldconfig -p 2>/dev/null | grep -q 'libatomic\.so\.1'; then
+                missing="${missing} libatomic1"
+            fi
+            if [[ ! -e /etc/ssl/certs/ca-certificates.crt ]] && [[ ! -e /etc/pki/tls/certs/ca-bundle.crt ]]; then
+                missing="${missing} ca-certificates"
+            fi
+            if [[ -n "$missing" ]]; then
+                echo "Missing OS prerequisites:${missing}" >&2
+                echo "Install them with your OS package manager." >&2
+                return 1
+            fi
+            ;;
+    esac
+}
+
+# Deletes the chezmoi entryState records of the convergence scripts so that
+# the next chezmoi apply runs them again, as rebootstrap does.
+reset_convergence_state() {
+    local name key
+
+    for name in \
+        darwin-mise-sync.sh \
+        python-default.sh \
+        public-skills.sh \
+        pi-subagents.sh \
+        pi-web-access.sh \
+        pi-pstack.sh \
+        claude-marketplace.sh \
+        codex-pstack.sh \
+        agy-pstack.sh; do
+        key="$HOME/.chezmoiscripts/${name}"
+        if ! chezmoi state delete --bucket=entryState --key="$key" >/dev/null 2>&1; then
+            echo "Could not reset the chezmoi state for $key" >&2
+            return 1
+        fi
+    done
+}
+
+# Checks that mise and the public skills CLI are installed after apply.
+verify_converged_tools() {
+    local mise_bin skills_bin candidate
+
+    mise_bin="$(command -v mise 2>/dev/null || true)"
+    if [[ -z "$mise_bin" ]]; then
+        for candidate in /opt/homebrew/bin/mise /usr/local/bin/mise "$HOME/.local/bin/mise"; do
+            if [[ -x "$candidate" ]]; then
+                mise_bin="$candidate"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$mise_bin" ]]; then
+        echo "mise is not installed after apply" >&2
+        return 1
+    fi
+
+    skills_bin="$(command -v skills 2>/dev/null || true)"
+    if [[ -z "$skills_bin" ]]; then
+        candidate="${XDG_DATA_HOME:-$HOME/.local/share}/mise/shims/skills"
+        if [[ -x "$candidate" ]]; then
+            skills_bin="$candidate"
+        fi
+    fi
+    if [[ -z "$skills_bin" ]]; then
+        echo "the public skills CLI is not installed after apply" >&2
+        return 1
+    fi
+}
+
 bootstrap_darwin() {
     local brew_bin
 
@@ -51,15 +154,30 @@ bootstrap_darwin() {
         exit 1
     fi
 
-    eval "$("$brew_bin" shellenv)"
+    eval "$(env HOMEBREW_NO_AUTO_UPDATE=1 "$brew_bin" shellenv)"
 
     echo "==> Installing GitHub CLI and chezmoi"
-    "$brew_bin" install gh chezmoi
+    env HOMEBREW_NO_AUTO_UPDATE=1 "$brew_bin" install gh chezmoi
 
     login_github_https
 
+    echo "==> Initializing ${DOTFILES_REPOSITORY}"
+    chezmoi init "https://github.com/${DOTFILES_REPOSITORY}.git"
+
+    echo "==> Applying the Brewfile"
+    chezmoi apply "$HOME/.config/homebrew/Brewfile"
+
+    echo "==> Installing the Homebrew packages in the Brewfile"
+    env HOMEBREW_NO_AUTO_UPDATE=1 "$brew_bin" bundle install --global --no-upgrade
+
+    echo "==> Resetting the chezmoi state of the convergence scripts"
+    reset_convergence_state
+
     echo "==> Applying ${DOTFILES_REPOSITORY}"
-    exec chezmoi init --apply "https://github.com/${DOTFILES_REPOSITORY}.git"
+    chezmoi apply
+    chezmoi apply
+
+    verify_converged_tools
 }
 
 # Explains a failed ssh -T git@github.com. The advice differs between a local
@@ -239,12 +357,12 @@ bootstrap_linux() {
             ;;
     esac
 
-    if ! command -v curl >/dev/null 2>&1; then
-        echo "curl is required." >&2
+    # Checked before anything is installed or changed. curl and git are
+    # needed on every path from here on.
+    if ! check_linux_prerequisites; then
         exit 1
     fi
 
-    # Checked before installing anything.
     if [[ "$protocol" != https ]]; then
         if check_github_ssh; then
             protocol=ssh
@@ -253,13 +371,6 @@ bootstrap_linux() {
         else
             exit 1
         fi
-    fi
-
-    # Without git, chezmoi clones with its built-in git, which does not get the
-    # token from GitHub CLI.
-    if [[ "$protocol" == https ]] && ! command -v git >/dev/null 2>&1; then
-        echo "git is required to clone over HTTPS." >&2
-        exit 1
     fi
 
     export PATH="$bin_dir:$PATH"
@@ -281,7 +392,9 @@ bootstrap_linux() {
     fi
 
     echo "==> Applying ${DOTFILES_REPOSITORY}"
-    exec chezmoi init --apply "$repository_url"
+    chezmoi init --apply "$repository_url"
+
+    verify_converged_tools
 }
 
 case "$(uname -s)" in
